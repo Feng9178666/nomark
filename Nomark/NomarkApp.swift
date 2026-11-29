@@ -4,7 +4,7 @@ import SwiftUI
 struct NomarkApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            RootView()
         }
     }
 }

@@ -1,52 +1,299 @@
 import Foundation
 
-struct Parser {
+final class Parser {
     static let shared = Parser()
 
-    func parse(_ text: String) async throws -> ParseResult {
-        guard let url = TextUtil.firstURL(in: text) else { throw ParseError.invalidLink }
-        let host = (url.host ?? "").lowercased()
-        if host.contains("douyin") {
-            return try await parseDouyin(url)
-        }
-        if host.contains("kuaishou") || host.contains("chenzhongtech") || host.contains("kwai") || host.contains("gifshow") {
-            return try await parseKuaishou(url)
-        }
-        if host.contains("xiaohongshu") || host.contains("xhslink") || host.contains("rednote") {
-            return try await parseXHS(url)
-        }
-        throw ParseError.unsupported
-    }
+    func parse(_ raw: String) async throws -> Work {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw ParseError.emptyInput }
+        guard let url = TextUtil.firstURL(in: text) else { throw ParseError.emptyInput }
 
-    private func resolve(_ url: URL, referer: String) async -> URL {
-        if let (_, final) = try? await HTTP.get(url, ua: UA.iphone, referer: referer) {
-            return final
+        let platform: Platform
+        if let detected = Platform.detect(url.absoluteString) {
+            platform = detected
+        } else if let detected = Platform.detect(text) {
+            platform = detected
+        } else {
+            throw ParseError.unsupported
         }
-        return url
+
+        switch platform {
+        case .douyin: return try await douyin(url)
+        case .kuaishou: return try await kuaishou(url)
+        case .xhs: return try await xhs(url)
+        }
     }
 
     // MARK: - 抖音
 
-    private func parseDouyin(_ url: URL) async throws -> ParseResult {
-        let final = await resolve(url, referer: Platform.douyin.referer)
-        var awemeID = Self.douyinID(from: final.absoluteString) ?? Self.douyinID(from: url.absoluteString)
+    private func douyin(_ url: URL) async throws -> Work {
+        var current = url
+        var html = ""
+        var meta: [String: String] = [:]
 
-        if awemeID == nil {
-            if let (data, _) = try? await HTTP.get(final, ua: UA.iphone, referer: Platform.douyin.referer) {
-                let html = String(decoding: data, as: UTF8.self)
-                awemeID = TextUtil.firstGroup("\"aweme_id\"\\s*:\\s*\"(\\d{15,25})\"", in: html)
-                    ?? TextUtil.firstGroup("/video/(\\d{15,25})", in: html)
+        if let (data, final) = try? await HTTP.get(url, ua: UA.iphone) {
+            current = final
+            html = String(decoding: data, as: UTF8.self)
+            meta = metaTags(in: html)
+        }
+
+        if let work = buildDouyin(from: html, meta: meta), !work.items.isEmpty {
+            return work
+        }
+
+        let awemeID = Parser.douyinID(from: current.absoluteString) ?? Parser.douyinID(from: url.absoluteString)
+        if let awemeID {
+            for page in ["https://www.iesdouyin.com/share/video/\(awemeID)/",
+                         "https://www.iesdouyin.com/share/note/\(awemeID)/"] {
+                guard let pageURL = URL(string: page),
+                      let (data, _) = try? await HTTP.get(pageURL, ua: UA.iphone) else { continue }
+                let pageHTML = String(decoding: data, as: UTF8.self)
+                if let work = buildDouyin(from: pageHTML, meta: metaTags(in: pageHTML)), !work.items.isEmpty {
+                    return work
+                }
             }
         }
 
-        if let awemeID, let result = try? await douyinPage(awemeID) {
-            return result
+        if let harvested = await Harvester.shared.harvest(url: current, platform: .douyin),
+           let work = buildDouyin(from: harvested.allText, meta: harvested.meta,
+                                  videoSrc: harvested.videoSrc, title: harvested.title),
+           !work.items.isEmpty {
+            return work
         }
-        if let harvested = try? await Harvester.shared.harvest(url: final, platform: .douyin),
-           let result = Self.douyin(harvest: harvested) {
-            return result
+        throw ParseError.failed("抖音没有拿到视频地址，可能是作品已删除或需要先在应用里登录抖音")
+    }
+
+    private func buildDouyin(from text: String, meta: [String: String], videoSrc: String? = nil, title: String = "") -> Work? {
+        guard !text.isEmpty || videoSrc != nil else { return nil }
+        var work = Work(platform: .douyin)
+
+        let heading = Extract.jsonString("desc", in: text)
+        work.title = heading ?? (meta["og:title"] ?? title)
+        work.author = Extract.jsonString("nickname", in: text) ?? ""
+
+        var urls = Extract.mediaURLs(in: text)
+        if let videoSrc, !videoSrc.isEmpty, !urls.contains(videoSrc) {
+            urls.insert(videoSrc, at: 0)
         }
-        throw ParseError.notFound("抖音没有返回视频地址，链接可能失效或作品已删除")
+
+        var items: [MediaItem] = []
+        if let first = urls.first, let url = TextUtil.url(first) {
+            items.append(MediaItem(url: url, kind: .video))
+        } else if let uri = Extract.douyinVideoID(in: text), let url = Extract.douyinPlayURL(uri: uri) {
+            items.append(MediaItem(url: url, kind: .video))
+        }
+
+        let images = Extract.imageURLs(in: text, hosts: ["douyinpic", "byteimg", "pstatp", "zhoujun"])
+        for raw in images.prefix(20) {
+            if let url = TextUtil.url(raw) {
+                items.append(MediaItem(url: url, kind: .image))
+            }
+        }
+
+        work.items = items
+        if let cover = meta["og:image"].flatMap(TextUtil.url) {
+            work.cover = cover
+        } else if let cover = items.first(where: { $0.kind == .video })?.url {
+            work.cover = nil
+        } else {
+            work.cover = items.first?.url
+        }
+        work.stats = stats(in: text, keys: [("点赞", "digg_count"), ("评论", "comment_count"),
+                                            ("收藏", "collect_count"), ("分享", "share_count")])
+        return work
+    }
+
+    // MARK: - 快手
+
+    private func kuaishou(_ url: URL) async throws -> Work {
+        var html = ""
+        var final = url
+        if let (data, resolved) = try? await HTTP.get(url, ua: UA.iphone) {
+            html = String(decoding: data, as: UTF8.self)
+            final = resolved
+        }
+        if let work = buildKuaishou(from: html), !work.items.isEmpty {
+            return work
+        }
+        if let harvested = await Harvester.shared.harvest(url: final, platform: .kuaishou),
+           let work = buildKuaishou(from: harvested.allText, videoSrc: harvested.videoSrc,
+                                    meta: harvested.meta, images: harvested.images),
+           !work.items.isEmpty {
+            return work
+        }
+        throw ParseError.failed("快手没有拿到内容，链接可能失效")
+    }
+
+    private func buildKuaishou(from text: String, videoSrc: String? = nil,
+                               meta: [String: String] = [:], images: [String] = []) -> Work? {
+        guard !text.isEmpty || videoSrc != nil || !images.isEmpty else { return nil }
+        var work = Work(platform: .kuaishou)
+        work.title = Extract.jsonString("caption", in: text)
+            ?? Extract.jsonString("shareCaption", in: text)
+            ?? meta["og:title"] ?? ""
+        work.author = Extract.jsonString("userName", in: text)
+            ?? Extract.jsonString("user_name", in: text) ?? ""
+
+        var items: [MediaItem] = []
+        var urls = Extract.mediaURLs(in: text)
+        if let videoSrc, !videoSrc.isEmpty, !urls.contains(videoSrc) {
+            urls.insert(videoSrc, at: 0)
+        }
+        if let first = urls.first, let url = TextUtil.url(first) {
+            items.append(MediaItem(url: url, kind: .video))
+        }
+
+        // 图集：ext_params.atlas.cdn[0] + atlas.list[]，另外把页面里的图床直链也收进来
+        if let json = HTML.extractJSON(after: "window.INIT_STATE", in: text),
+           let atlas = JSONPath.find("atlas", in: json) as? [String: Any] {
+            let host = (atlas["cdn"] as? [String])?.first
+            if let list = atlas["list"] as? [String], let host {
+                for path in list {
+                    let raw = path.hasPrefix("http") ? path : "https://\(host)/\(path)"
+                    if let url = TextUtil.url(raw) {
+                        items.append(MediaItem(url: url, kind: .image))
+                    }
+                }
+            }
+        }
+
+        if items.isEmpty {
+            var gallery = Extract.imageURLs(in: text, hosts: ["yximgs", "kwimgs", "kwaicdn"])
+            for raw in images where !gallery.contains(raw) { gallery.append(raw) }
+            for raw in gallery.prefix(30) {
+                if let url = TextUtil.url(raw) {
+                    if items.contains(where: { $0.url == url }) { continue }
+                    items.append(MediaItem(url: url, kind: .image))
+                }
+            }
+        }
+
+        work.items = items
+        if let raw = Extract.jsonString("coverUrl", in: text), let url = TextUtil.url(raw) {
+            work.cover = url
+        } else {
+            work.cover = items.first?.url
+        }
+        work.stats = stats(in: text, keys: [("点赞", "likeCount"), ("评论", "commentCount"),
+                                            ("浏览", "viewCount"), ("收藏", "collectCount")])
+        return work
+    }
+
+    // MARK: - 小红书
+
+    private func xhs(_ url: URL) async throws -> Work {
+        var html = ""
+        var final = url
+        if let (data, resolved) = try? await HTTP.get(url, ua: UA.iphone) {
+            html = String(decoding: data, as: UTF8.self)
+            final = resolved
+        }
+
+        if let note = noteJSON(from: html), let work = buildXHS(text: note, meta: metaTags(in: html)),
+           !work.items.isEmpty {
+            return work
+        }
+        if let work = buildXHS(text: html, meta: metaTags(in: html)), !work.items.isEmpty {
+            return work
+        }
+        if let harvested = await Harvester.shared.harvest(url: final, platform: .xhs),
+           let work = buildXHS(text: harvested.allText, meta: harvested.meta,
+                               videoSrc: harvested.videoSrc, extra: harvested.images),
+           !work.items.isEmpty {
+            return work
+        }
+        throw ParseError.failed("小红书没有拿到内容，笔记可能需要先在应用里登录小红书")
+    }
+
+    private func noteJSON(from html: String) -> String? {
+        guard let json = HTML.extractJSON(after: "window.__INITIAL_STATE__", in: html),
+              let map = JSONPath.find("noteDetailMap", in: json) as? [String: Any],
+              let entry = map.values.first as? [String: Any],
+              let note = entry["note"] as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: note, options: []) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func buildXHS(text: String, meta: [String: String], videoSrc: String? = nil, extra: [String] = []) -> Work? {
+        guard !text.isEmpty || videoSrc != nil || !extra.isEmpty else { return nil }
+        var work = Work(platform: .xhs)
+        work.title = Extract.jsonString("title", in: text)
+            ?? Extract.jsonString("desc", in: text)
+            ?? meta["og:title"] ?? ""
+        work.author = Extract.jsonString("nickname", in: text) ?? ""
+
+        var items: [MediaItem] = []
+        if let master = Extract.jsonString("masterUrl", in: text), let url = TextUtil.url(master) {
+            items.append(MediaItem(url: url, kind: .video))
+        } else if let url = Extract.mediaURLs(in: text).first.flatMap(TextUtil.url) {
+            items.append(MediaItem(url: url, kind: .video))
+        } else if let videoSrc, let url = TextUtil.url(videoSrc) {
+            items.append(MediaItem(url: url, kind: .video))
+        }
+
+        if items.isEmpty {
+            var gallery: [String] = []
+            for key in ["urlDefault", "urlPre", "url"] {
+                guard let regex = try? NSRegularExpression(
+                    pattern: "\"\(key)\"\\s*:\\s*\"(https[^\"]+)\"") else { continue }
+                let ns = text as NSString
+                for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                    let raw = Extract.unescape(ns.substring(with: match.range(at: 1)))
+                    if raw.contains("xhscdn") || raw.contains("sns-webpic") {
+                        if !gallery.contains(raw) { gallery.append(raw) }
+                    }
+                }
+            }
+            for raw in extra where raw.contains("xhscdn") && !gallery.contains(raw) {
+                gallery.append(raw)
+            }
+            let filtered = gallery.filter { $0.contains(".jpg") || $0.contains(".webp") || $0.contains(".png") || $0.contains("sns-webpic") }
+            for raw in filtered.prefix(40) {
+                if let url = TextUtil.url(raw) {
+                    items.append(MediaItem(url: url, kind: .image))
+                }
+            }
+        }
+
+        work.items = items
+        work.cover = meta["og:image"].flatMap(TextUtil.url) ?? items.first?.url
+        work.stats = stats(in: text, keys: [("点赞", "likedCount"), ("收藏", "collectedCount"),
+                                            ("评论", "commentCount")])
+        return work
+    }
+
+    // MARK: - 通用
+
+    private func metaTags(in html: String) -> [String: String] {
+        var meta: [String: String] = [:]
+        let pattern = "<meta[^>]+(?:property|name)=\"([^\"]+)\"[^>]+content=\"([^\"]*)\""
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return meta }
+        let ns = html as NSString
+        for match in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+            let key = ns.substring(with: match.range(at: 1))
+            let value = ns.substring(with: match.range(at: 2))
+            meta[key] = value
+        }
+        return meta
+    }
+
+    private func stats(in text: String, keys: [(String, String)]) -> [(label: String, value: String)] {
+        var result: [(String, String)] = []
+        for (label, key) in keys {
+            guard let value = Extract.jsonInt(key, in: text), value > 0 else { continue }
+            result.append((label, Self.format(value)))
+        }
+        return result
+    }
+
+    static func format(_ value: Int) -> String {
+        if value >= 100_000_000 {
+            return String(format: "%.1f亿", Double(value) / 100_000_000)
+        }
+        if value >= 10_000 {
+            return String(format: "%.1f万", Double(value) / 10_000)
+        }
+        return "\(value)"
     }
 
     static func douyinID(from text: String) -> String? {
@@ -63,285 +310,5 @@ struct Parser {
             if let hit = TextUtil.firstGroup(pattern, in: text) { return hit }
         }
         return nil
-    }
-
-    private func douyinPage(_ awemeID: String) async throws -> ParseResult {
-        let pages = [
-            "https://www.iesdouyin.com/share/video/\(awemeID)/",
-            "https://www.iesdouyin.com/share/note/\(awemeID)/",
-            "https://www.douyin.com/video/\(awemeID)"
-        ]
-        for page in pages {
-            guard let pageURL = URL(string: page) else { continue }
-            guard let (data, _) = try? await HTTP.get(pageURL, ua: UA.iphone, referer: Platform.douyin.referer) else { continue }
-            let html = String(decoding: data, as: UTF8.self)
-            if let json = HTML.extractJSON(after: "window._ROUTER_DATA", in: html),
-               let result = try? Self.douyin(json: json) {
-                return result
-            }
-            if let json = HTML.renderData(in: html), let result = try? Self.douyin(json: json) {
-                return result
-            }
-        }
-        throw ParseError.notFound("抖音页面里没有视频数据")
-    }
-
-    static func douyin(json: Any) throws -> ParseResult {
-        let title = JSONPath.string("desc", in: json) ?? ""
-        let author = JSONPath.string("nickname", in: json) ?? ""
-
-        var assets: [MediaAsset] = []
-        var cover: URL?
-
-        if let play = JSONPath.find("play_addr", in: json) as? [String: Any] {
-            let uri = play["uri"] as? String
-            let list = (play["url_list"] as? [String]) ?? []
-            if let asset = douyinAsset(uri: uri, list: list) {
-                assets.append(asset)
-            }
-        }
-
-        if let coverDict = JSONPath.find("cover", in: json) as? [String: Any],
-           let list = coverDict["url_list"] as? [String],
-           let first = list.first {
-            cover = TextUtil.url(first)
-        }
-
-        if let images = JSONPath.find("images", in: json) as? [[String: Any]] {
-            for image in images {
-                guard let list = image["url_list"] as? [String], let raw = list.last else { continue }
-                if let url = TextUtil.url(raw) {
-                    assets.append(MediaAsset(url: url, isVideo: false))
-                    if cover == nil { cover = url }
-                }
-            }
-        }
-
-        guard !assets.isEmpty else { throw ParseError.notFound("抖音没有给出可下载地址") }
-        return ParseResult(platform: .douyin, title: title, author: author, cover: cover, assets: assets)
-    }
-
-    /// 抖音播放地址：取 playwm -> play 的无水印通道，另留 snssdk 官方播放接口做备用
-    static func douyinAsset(uri: String?, list: [String]) -> MediaAsset? {
-        var primary: URL?
-        var alternates: [URL] = []
-
-        for raw in list {
-            let fixed = raw
-                .replacingOccurrences(of: "playwm", with: "play")
-                .replacingOccurrences(of: "&watermark=1", with: "&watermark=0")
-                .replacingOccurrences(of: "watermark=1", with: "watermark=0")
-            if let url = TextUtil.url(fixed) {
-                primary = url
-                break
-            }
-        }
-
-        if let uri, !uri.isEmpty,
-           let url = TextUtil.url("https://aweme.snssdk.com/aweme/v1/play/?video_id=\(uri)&ratio=1080p&line=0") {
-            if primary == nil { primary = url } else { alternates.append(url) }
-        }
-
-        guard let primary else { return nil }
-        return MediaAsset(url: primary, isVideo: true, alternates: alternates)
-    }
-
-    static func douyin(harvest: Harvested) -> ParseResult? {
-        if let raw = harvest.router, let data = raw.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
-           let result = try? douyin(json: json) {
-            return result
-        }
-        if let raw = harvest.render, let data = raw.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
-           let result = try? douyin(json: json) {
-            return result
-        }
-        let candidates = harvest.mediaURLs(platform: .douyin)
-        var urls: [URL] = []
-        for raw in candidates {
-            let fixed = raw
-                .replacingOccurrences(of: "playwm", with: "play")
-                .replacingOccurrences(of: "&watermark=1", with: "&watermark=0")
-            if let url = TextUtil.url(fixed), !urls.contains(url) { urls.append(url) }
-        }
-        guard let first = urls.first else { return nil }
-        return ParseResult(platform: .douyin, title: harvest.title, author: "",
-                           cover: TextUtil.url(harvest.meta["og:image"]),
-                           assets: [MediaAsset(url: first, isVideo: true, alternates: Array(urls.dropFirst()))])
-    }
-
-    // MARK: - 快手
-
-    private func parseKuaishou(_ url: URL) async throws -> ParseResult {
-        let (data, final) = try await HTTP.get(url, ua: UA.iphone, referer: Platform.kuaishou.referer)
-        let html = String(decoding: data, as: UTF8.self)
-
-        if let state = HTML.extractJSON(after: "window.INIT_STATE", in: html),
-           let result = try? Self.kuaishou(state: state) {
-            return result
-        }
-        if let result = try? Self.kuaishou(html: html) {
-            return result
-        }
-        if let harvested = try? await Harvester.shared.harvest(url: final, platform: .kuaishou),
-           let result = Self.kuaishou(harvest: harvested) {
-            return result
-        }
-        throw ParseError.notFound("快手没有返回视频地址")
-    }
-
-    static func kuaishou(state: Any) throws -> ParseResult {
-        var assets: [MediaAsset] = []
-
-        if let list = JSONPath.find("mainMvUrls", in: state) as? [[String: Any]] {
-            for item in list {
-                if let raw = item["url"] as? String, let url = TextUtil.url(raw) {
-                    assets.append(MediaAsset(url: url, isVideo: true))
-                    break
-                }
-            }
-        }
-        if assets.isEmpty, let raw = JSONPath.find("srcNoMark", in: state) as? String, let url = TextUtil.url(raw) {
-            assets.append(MediaAsset(url: url, isVideo: true))
-        }
-        if assets.isEmpty, let raw = JSONPath.find("photoUrl", in: state) as? String, let url = TextUtil.url(raw) {
-            assets.append(MediaAsset(url: url, isVideo: true))
-        }
-
-        var cover: URL?
-        if let covers = JSONPath.find("coverUrls", in: state) as? [[String: Any]],
-           let raw = covers.first?["url"] as? String {
-            cover = TextUtil.url(raw)
-        }
-        if cover == nil, let raw = JSONPath.find("coverUrl", in: state) as? String {
-            cover = TextUtil.url(raw)
-        }
-
-        guard !assets.isEmpty else { throw ParseError.notFound("快手图集或视频地址为空") }
-
-        let title = JSONPath.string("caption", in: state)
-            ?? JSONPath.string("shareCaption", in: state)
-            ?? ""
-        let author = JSONPath.string("userName", in: state)
-            ?? JSONPath.string("user_name", in: state)
-            ?? ""
-        return ParseResult(platform: .kuaishou, title: title, author: author, cover: cover, assets: assets)
-    }
-
-    static func kuaishou(html: String) throws -> ParseResult {
-        let candidates = TextUtil.allMatches("https://[A-Za-z0-9\\-._~/]+(?:\\.mp4)[^\"\\\\\\s<>]*", in: html)
-            .filter { $0.contains("kwimgs") || $0.contains("kwaicdn") || $0.contains("gifshow") }
-        guard let raw = candidates.first, let url = TextUtil.url(raw) else {
-            throw ParseError.notFound("快手页面里没有直链")
-        }
-        let title = TextUtil.firstGroup("\"caption\"\\s*:\\s*\"([^\"]{0,160})\"", in: html) ?? ""
-        let author = TextUtil.firstGroup("\"userName\"\\s*:\\s*\"([^\"]{0,40})\"", in: html) ?? ""
-        return ParseResult(platform: .kuaishou, title: title, author: author, cover: nil,
-                           assets: [MediaAsset(url: url, isVideo: true)])
-    }
-
-    static func kuaishou(harvest: Harvested) -> ParseResult? {
-        let candidates = harvest.mediaURLs(platform: .kuaishou).compactMap { TextUtil.url($0) }
-        if let first = candidates.first {
-            return ParseResult(platform: .kuaishou, title: harvest.title, author: "",
-                               cover: TextUtil.url(harvest.meta["og:image"]),
-                               assets: [MediaAsset(url: first, isVideo: true, alternates: Array(candidates.dropFirst()))])
-        }
-        let images = harvest.images.compactMap { TextUtil.url($0) }
-        guard !images.isEmpty else { return nil }
-        return ParseResult(platform: .kuaishou, title: harvest.title, author: "",
-                           cover: images.first,
-                           assets: images.map { MediaAsset(url: $0, isVideo: false) })
-    }
-
-    // MARK: - 小红书
-
-    private func parseXHS(_ url: URL) async throws -> ParseResult {
-        let final = await resolve(url, referer: Platform.xhs.referer)
-        if let (data, _) = try? await HTTP.get(final, ua: UA.iphone, referer: Platform.xhs.referer) {
-            let html = String(decoding: data, as: UTF8.self)
-            if let state = HTML.extractJSON(after: "window.__INITIAL_STATE__", in: html),
-               let result = try? Self.xhs(state: state) {
-                return result
-            }
-        }
-        if let harvested = try? await Harvester.shared.harvest(url: final, platform: .xhs),
-           let result = Self.xhs(harvest: harvested) {
-            return result
-        }
-        throw ParseError.blocked(.xhs)
-    }
-
-    static func xhs(state: Any) throws -> ParseResult {
-        guard let map = JSONPath.find("noteDetailMap", in: state) as? [String: Any],
-              let entry = map.values.first as? [String: Any],
-              let note = entry["note"] as? [String: Any] else {
-            throw ParseError.notFound("小红书页面里没有笔记数据")
-        }
-        return try xhs(note: note)
-    }
-
-    static func xhs(note: [String: Any]) throws -> ParseResult {
-        var title = (note["title"] as? String) ?? ""
-        if title.isEmpty { title = (note["desc"] as? String) ?? "" }
-        var author = ""
-        if let user = note["user"] as? [String: Any] {
-            author = (user["nickname"] as? String) ?? (user["nickName"] as? String) ?? ""
-        }
-
-        var images: [MediaAsset] = []
-        if let list = note["imageList"] as? [[String: Any]] {
-            for image in list {
-                var raw = image["urlDefault"] as? String
-                if raw == nil { raw = image["url"] as? String }
-                if raw == nil, let info = image["infoList"] as? [[String: Any]] {
-                    raw = info.last?["url"] as? String
-                }
-                guard let raw, let url = TextUtil.url(raw) else { continue }
-                images.append(MediaAsset(url: url, isVideo: false))
-            }
-        }
-
-        var cover = images.first?.url
-        if let video = note["video"] as? [String: Any] {
-            if cover == nil, let raw = video["image"] as? String {
-                cover = TextUtil.url(raw)
-            }
-            if let media = video["media"] as? [String: Any],
-               let stream = media["stream"] as? [String: Any] {
-                for key in ["h264", "h265", "av1"] {
-                    guard let list = stream[key] as? [[String: Any]] else { continue }
-                    for item in list {
-                        guard let raw = item["masterUrl"] as? String, let url = TextUtil.url(raw) else { continue }
-                        let alternates = (item["backupUrls"] as? [String] ?? []).compactMap { TextUtil.url($0) }
-                        return ParseResult(platform: .xhs, title: title, author: author, cover: cover,
-                                           assets: [MediaAsset(url: url, isVideo: true, alternates: alternates)])
-                    }
-                }
-            }
-        }
-
-        guard !images.isEmpty else { throw ParseError.notFound("小红书没有给出图片或视频") }
-        return ParseResult(platform: .xhs, title: title, author: author, cover: cover, assets: images)
-    }
-
-    static func xhs(harvest: Harvested) -> ParseResult? {
-        if let raw = harvest.state, let data = raw.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
-           let result = try? xhs(state: json) {
-            return result
-        }
-        let videos = harvest.mediaURLs(platform: .xhs).compactMap { TextUtil.url($0) }
-        if let first = videos.first {
-            return ParseResult(platform: .xhs, title: harvest.title, author: "",
-                               cover: TextUtil.url(harvest.meta["og:image"]),
-                               assets: [MediaAsset(url: first, isVideo: true, alternates: Array(videos.dropFirst()))])
-        }
-        let images = harvest.images.filter { $0.contains("xhscdn") }.compactMap { TextUtil.url($0) }
-        guard !images.isEmpty else { return nil }
-        return ParseResult(platform: .xhs, title: harvest.title, author: "",
-                           cover: images.first,
-                           assets: images.map { MediaAsset(url: $0, isVideo: false) })
     }
 }

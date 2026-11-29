@@ -6,6 +6,7 @@ struct Harvested {
     var videoSrc: String?
     var resources: [String] = []
     var images: [String] = []
+    var bodies: [String] = []
     var state: String?
     var router: String?
     var render: String?
@@ -18,6 +19,7 @@ struct Harvested {
         videoSrc = json["video"] as? String
         resources = (json["res"] as? [String]) ?? []
         images = (json["imgs"] as? [String]) ?? []
+        bodies = (json["bodies"] as? [String]) ?? []
         state = json["state"] as? String
         router = json["router"] as? String
         render = json["render"] as? String
@@ -26,82 +28,180 @@ struct Harvested {
     }
 
     var isEmpty: Bool {
-        (videoSrc ?? "").isEmpty && resources.isEmpty && images.isEmpty && state == nil && router == nil
+        (videoSrc ?? "").isEmpty && resources.isEmpty && images.isEmpty
+            && bodies.isEmpty && state == nil && router == nil && render == nil
     }
 
-    /// 页面已经发出去的多媒体请求，按平台挑出可下载的直链
+    var allText: String {
+        var parts: [String] = []
+        if let router { parts.append(router) }
+        if let render { parts.append(render) }
+        if let state { parts.append(state) }
+        parts.append(contentsOf: bodies)
+        return parts.joined(separator: "\n")
+    }
+
     func mediaURLs(platform: Platform) -> [String] {
         var hits: [String] = []
         if let videoSrc, !videoSrc.isEmpty { hits.append(videoSrc) }
-        hits.append(contentsOf: resources)
-        let keys: [String]
-        switch platform {
-        case .douyin:
-            keys = ["douyinvod", "aweme.snssdk.com/aweme/v1/play", ".mp4", "v3-", "v26-"]
-        case .kuaishou:
-            keys = ["kwimgs", "kwaicdn", ".mp4", "gifshow"]
-        case .xhs:
-            keys = ["sns-video", "xhscdn.com", ".mp4"]
-        }
-        let filtered = hits.filter { raw in
-            guard raw.hasPrefix("http") else { return false }
-            let lower = raw.lowercased()
-            guard lower.contains(".mp4") || lower.contains("video") || keys.contains(where: { lower.contains($0) }) else {
-                return false
-            }
-            if lower.contains("avatar") || lower.contains("cover") || lower.contains(".jpg") || lower.contains(".png") {
-                return false
-            }
-            return true
-        }
+        hits.append(contentsOf: resources.filter { $0.lowercased().contains(".mp4") })
+        hits.append(contentsOf: Extract.mediaURLs(in: allText))
         var unique: [String] = []
-        for item in filtered where !unique.contains(item) {
+        for item in hits where !unique.contains(item) {
             unique.append(item)
         }
         return unique
     }
 }
 
-/// 平台页面自带签名逻辑，原生请求拿不到数据时，用官方页面在自己的 WebView 里跑一遍，
-/// 再把它渲染出来的数据读回来。全程仍然只访问抖音/快手/小红书的官方域名。
+/// 平台页面自带签名逻辑（抖音 Argus、小红书 x-s），原生请求拿不到数据。
+/// 这里在自己的 WebView 里打开官方页面，拦截页面自己发出的接口响应，把它已经拿到的数据读回来。
 @MainActor
-final class Harvester: NSObject, WKNavigationDelegate {
+final class Harvester: NSObject {
     static let shared = Harvester()
 
-    private var activeWebView: WKWebView?
+    /// 登录态持久化：小红书、抖音网页版登录一次之后可以一直复用
+    static let store = WKWebsiteDataStore.default()
 
-    func harvest(url: URL, platform: Platform, timeout: TimeInterval = 20) async throws -> Harvested? {
+    private var keepAlive: [WKWebView] = []
+
+    private static let hook = #"""
+    (function () {
+      if (window.__nmHook) { return; }
+      window.__nmHook = true;
+      window.__nmCap = window.__nmCap || [];
+      function push(kind, url, body) {
+        try {
+          var text = String(body || "");
+          if (text.length < 40) { return; }
+          if (text.length > 900000) { text = text.slice(0, 900000); }
+          window.__nmCap.push({ u: String(url || ""), b: text });
+          while (window.__nmCap.length > 10) { window.__nmCap.shift(); }
+        } catch (e) {}
+      }
+      try {
+        var of = window.fetch;
+        if (of) {
+          window.fetch = function () {
+            var args = arguments;
+            var target = "";
+            try { target = (args[0] && args[0].url) ? args[0].url : String(args[0] || ""); } catch (e) {}
+            var p = of.apply(this, args);
+            try {
+              p.then(function (r) {
+                try { r.clone().text().then(function (t) { push("fetch", target, t); }); } catch (e) {}
+              });
+            } catch (e) {}
+            return p;
+          };
+        }
+      } catch (e) {}
+      try {
+        var XO = XMLHttpRequest.prototype.open;
+        var XS = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function (m, u) {
+          try { this.__nmU = u; } catch (e) {}
+          return XO.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function () {
+          var self = this;
+          try {
+            self.addEventListener("load", function () {
+              try {
+                var t = self.responseText;
+                if (t && t.length > 40) { push("xhr", self.__nmU, t); }
+              } catch (e) {}
+            });
+          } catch (e) {}
+          return XS.apply(this, arguments);
+        };
+      } catch (e) {}
+    })();
+    """#
+
+    /// 打开一个可见的登录页，让用户在官方页面上登录，cookie 会留在 store 里
+    func makeLoginWebView(url: URL) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = Self.store
+        config.allowsInlineMediaPlayback = true
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = UA.iphone
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func harvest(url: URL, platform: Platform, timeout: TimeInterval = 22) async -> Harvested? {
+        let candidates = Self.candidates(for: url, platform: platform)
+        var best: Harvested?
+
+        for (target, userAgent) in candidates {
+            guard let result = await runOnce(url: target, userAgent: userAgent,
+                                             platform: platform, timeout: timeout) else { continue }
+            if Self.isUseful(result, platform: platform) { return result }
+            if best == nil || result.allText.count > (best?.allText.count ?? 0) {
+                best = result
+            }
+        }
+        return best
+    }
+
+    private static func candidates(for url: URL, platform: Platform) -> [(URL, String)] {
+        switch platform {
+        case .douyin:
+            var list: [(URL, String)] = []
+            if let id = Parser.douyinID(from: url.absoluteString) {
+                if let share = URL(string: "https://www.iesdouyin.com/share/video/\(id)/") {
+                    list.append((share, UA.iphone))
+                }
+                if let web = URL(string: "https://www.douyin.com/video/\(id)") {
+                    list.append((web, UA.web))
+                }
+            }
+            list.append((url, UA.iphone))
+            return list
+        case .kuaishou:
+            return [(url, UA.iphone)]
+        case .xhs:
+            return [(url, UA.iphone), (url, UA.web)]
+        }
+    }
+
+    private func runOnce(url: URL, userAgent: String, platform: Platform, timeout: TimeInterval) async -> Harvested? {
         guard let host = Self.hostWindow() else { return nil }
 
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
+        config.websiteDataStore = Self.store
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.userContentController.addUserScript(
+            WKUserScript(source: Self.hook, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        )
 
-        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
-        webView.navigationDelegate = self
-        webView.customUserAgent = UA.iphone
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 860), configuration: config)
+        webView.customUserAgent = userAgent
         webView.alpha = 0.02
         webView.isUserInteractionEnabled = false
         webView.scrollView.isScrollEnabled = false
         host.insertSubview(webView, at: 0)
-        activeWebView = webView
+        keepAlive = [webView]
 
         defer {
             webView.stopLoading()
-            webView.navigationDelegate = nil
             webView.removeFromSuperview()
-            activeWebView = nil
+            keepAlive = []
         }
 
         webView.load(URLRequest(url: url, timeoutInterval: timeout))
 
         let deadline = Date().addingTimeInterval(timeout)
         var latest: Harvested?
+        var ticks = 0
 
         while Date() < deadline {
-            try? await Task.sleep(nanoseconds: 800_000_000)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            ticks += 1
+            _ = try? await webView.evaluateJavaScript("document.querySelectorAll('video').forEach(function(v){try{v.muted=true;v.play();}catch(e){}});")
             let output = try? await webView.evaluateJavaScript(Self.probe)
             guard let raw = output as? String,
                   let data = raw.data(using: .utf8),
@@ -110,9 +210,8 @@ final class Harvester: NSObject, WKNavigationDelegate {
             }
             let harvested = Harvested(json: object)
             if !harvested.isEmpty { latest = harvested }
-            if Self.isUseful(harvested, platform: platform) {
-                return harvested
-            }
+            if Self.isUseful(harvested, platform: platform) { return harvested }
+            if ticks >= 30 { break }
         }
         return latest
     }
@@ -120,17 +219,15 @@ final class Harvester: NSObject, WKNavigationDelegate {
     private static func isUseful(_ harvested: Harvested, platform: Platform) -> Bool {
         switch platform {
         case .douyin:
-            if let router = harvested.router, router.contains("play_addr") { return true }
-            if let render = harvested.render, render.contains("play_addr") { return true }
-            return !harvested.mediaURLs(platform: .douyin).isEmpty
+            if !Extract.mediaURLs(in: harvested.allText).isEmpty { return true }
+            return !(harvested.videoSrc ?? "").isEmpty
         case .kuaishou:
-            return !harvested.mediaURLs(platform: .kuaishou).isEmpty
+            if !harvested.mediaURLs(platform: .kuaishou).isEmpty { return true }
+            return !Extract.imageURLs(in: harvested.allText, hosts: ["yximgs", "kwimgs", "kwaicdn"]).isEmpty
         case .xhs:
-            if let state = harvested.state,
-               state.contains("masterUrl") || state.contains("imageList") || state.contains("noteDetailMap") {
-                return true
-            }
-            return !harvested.mediaURLs(platform: .xhs).isEmpty
+            if !Extract.mediaURLs(in: harvested.allText).isEmpty { return true }
+            if !Extract.imageURLs(in: harvested.allText, hosts: ["xhscdn"]).isEmpty { return true }
+            return !(harvested.videoSrc ?? "").isEmpty
         }
     }
 
@@ -161,7 +258,7 @@ final class Harvester: NSObject, WKNavigationDelegate {
         var width = node.naturalWidth || 0;
         if (src.indexOf("http") === 0 && width >= 200) { images.push(src); }
       });
-      out.imgs = images.slice(0, 30);
+      out.imgs = images.slice(0, 40);
       try {
         var res = [];
         if (window.performance && performance.getEntriesByType) {
@@ -169,7 +266,12 @@ final class Harvester: NSObject, WKNavigationDelegate {
             if (entry && entry.name) { res.push(entry.name); }
           });
         }
-        out.res = res.slice(0, 200);
+        out.res = res.slice(0, 300);
+      } catch (e) {}
+      try {
+        if (window.__nmCap) {
+          out.bodies = window.__nmCap.map(function (item) { return item.b; });
+        }
       } catch (e) {}
       try {
         if (window.__INITIAL_STATE__) {
