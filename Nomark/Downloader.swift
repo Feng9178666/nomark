@@ -1,5 +1,8 @@
 import Foundation
 import Photos
+import UIKit
+import ImageIO
+import UniformTypeIdentifiers
 
 final class Downloader {
     static let shared = Downloader()

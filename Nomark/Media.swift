@@ -3,29 +3,18 @@ import Foundation
 enum Platform: String, CaseIterable {
     case douyin = "抖音"
     case kuaishou = "快手"
-    case xhs = "小红书"
-
-    var host: String {
-        switch self {
-        case .douyin: return "iesdouyin.com"
-        case .kuaishou: return "kuaishou.com"
-        case .xhs: return "xiaohongshu.com"
-        }
-    }
 
     var loginURL: URL? {
         switch self {
         case .douyin: return URL(string: "https://www.douyin.com/")
         case .kuaishou: return URL(string: "https://www.kuaishou.com/")
-        case .xhs: return URL(string: "https://www.xiaohongshu.com/")
         }
     }
 
     static func detect(_ text: String) -> Platform? {
         let lower = text.lowercased()
         if lower.contains("douyin") || lower.contains("iesdou") { return .douyin }
-        if lower.contains("kuaishou") || lower.contains("chengzijianzhan") || lower.contains("kwai") { return .kuaishou }
-        if lower.contains("xiaohongshu") || lower.contains("xhslink") { return .xhs }
+        if lower.contains("kuaishou") || lower.contains("chengzhongtech") || lower.contains("kwai") { return .kuaishou }
         return nil
     }
 }
@@ -39,6 +28,8 @@ struct MediaItem: Identifiable {
     let id = UUID()
     let url: URL
     let kind: MediaKind
+    /// 实况照片：图片 + 配对视频，保存时合成 Live Photo
+    var pairedVideo: URL?
 }
 
 struct Work {
@@ -77,7 +68,7 @@ enum ParseError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .emptyInput: return "先粘贴链接"
-        case .unsupported: return "只支持抖音、快手、小红书的链接"
+        case .unsupported: return "只支持抖音、快手的链接"
         case .failed(let reason): return reason
         }
     }

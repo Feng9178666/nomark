@@ -20,7 +20,6 @@ final class Parser {
         switch platform {
         case .douyin: return try await douyin(url)
         case .kuaishou: return try await kuaishou(url)
-        case .xhs: return try await xhs(url)
         }
     }
 
@@ -60,46 +59,60 @@ final class Parser {
            !work.items.isEmpty {
             return work
         }
-        throw ParseError.failed("抖音没有拿到视频地址，可能是作品已删除或需要先在应用里登录抖音")
+        throw ParseError.failed("抖音没有拿到内容，可能是作品已删除；也可以先「在应用内登录抖音」再解析")
     }
 
-    private func buildDouyin(from text: String, meta: [String: String], videoSrc: String? = nil, title: String = "") -> Work? {
+    private func buildDouyin(from text: String, meta: [String: String],
+                             videoSrc: String? = nil, title: String = "") -> Work? {
         guard !text.isEmpty || videoSrc != nil else { return nil }
         var work = Work(platform: .douyin)
 
-        let heading = Extract.jsonString("desc", in: text)
-        work.title = heading ?? (meta["og:title"] ?? title)
+        work.title = Extract.jsonString("desc", in: text) ?? (meta["og:title"] ?? title)
         work.author = Extract.jsonString("nickname", in: text) ?? ""
 
+        var items: [MediaItem] = []
+
+        // 视频作品
         var urls = Extract.mediaURLs(in: text)
         if let videoSrc, !videoSrc.isEmpty, !urls.contains(videoSrc) {
             urls.insert(videoSrc, at: 0)
         }
-
-        var items: [MediaItem] = []
         if let first = urls.first, let url = TextUtil.url(first) {
             items.append(MediaItem(url: url, kind: .video))
         } else if let uri = Extract.douyinVideoID(in: text), let url = Extract.douyinPlayURL(uri: uri) {
             items.append(MediaItem(url: url, kind: .video))
         }
 
-        if items.isEmpty {
-            let images = Extract.imageURLs(in: text, hosts: ["douyinpic", "byteimg", "pstatp"])
-            for raw in images.prefix(30) {
-                if let url = TextUtil.url(raw) {
-                    items.append(MediaItem(url: url, kind: .image))
-                }
+        // 图文 / 实况：按 images[] 结构化取，同一张图只留一张
+        let livePhotos = Extract.douyinImages(in: text)
+        if !livePhotos.isEmpty {
+            var seen = Set<String>()
+            for entry in livePhotos {
+                let key = Extract.imageKey(entry.image)
+                if seen.contains(key) { continue }
+                seen.insert(key)
+                guard let imageURL = TextUtil.url(entry.image) else { continue }
+                let paired = entry.video.flatMap(TextUtil.url)
+                if items.contains(where: { $0.url == imageURL }) { continue }
+                items.append(MediaItem(url: imageURL, kind: .image, pairedVideo: paired))
+            }
+        }
+
+        // 兜底：页面里散落的图片直链，依旧按图片指纹去重
+        if items.filter({ $0.kind == .image }).isEmpty {
+            let gallery = Extract.uniqueImages(Extract.imageURLs(in: text, hosts: ["douyinpic", "byteimg", "pstatp"]))
+            let videoKeys = items.filter { $0.kind == .video }.map { Extract.imageKey($0.url.absoluteString) }
+            for raw in gallery.prefix(40) {
+                let key = Extract.imageKey(raw)
+                if videoKeys.contains(key) { continue }
+                guard let url = TextUtil.url(raw) else { continue }
+                if items.contains(where: { $0.url == url }) { continue }
+                items.append(MediaItem(url: url, kind: .image))
             }
         }
 
         work.items = items
-        if let cover = meta["og:image"].flatMap(TextUtil.url) {
-            work.cover = cover
-        } else if let cover = items.first(where: { $0.kind == .video })?.url {
-            work.cover = nil
-        } else {
-            work.cover = items.first?.url
-        }
+        work.cover = meta["og:image"].flatMap(TextUtil.url) ?? items.first?.url
         work.stats = stats(in: text, keys: [("点赞", "digg_count"), ("评论", "comment_count"),
                                             ("收藏", "collect_count"), ("分享", "share_count")])
         return work
@@ -145,28 +158,22 @@ final class Parser {
             items.append(MediaItem(url: url, kind: .video))
         }
 
-        // 图集：ext_params.atlas.cdn[0] + atlas.list[]，另外把页面里的图床直链也收进来
-        if let json = HTML.extractJSON(after: "window.INIT_STATE", in: text),
-           let atlas = JSONPath.find("atlas", in: json) as? [String: Any] {
-            let host = (atlas["cdn"] as? [String])?.first
-            if let list = atlas["list"] as? [String], let host {
+        if items.isEmpty {
+            var gallery: [String] = []
+            if let json = HTML.extractJSON(after: "window.INIT_STATE", in: text),
+               let atlas = JSONPath.find("atlas", in: json) as? [String: Any],
+               let host = (atlas["cdn"] as? [String])?.first,
+               let list = atlas["list"] as? [String] {
                 for path in list {
-                    let raw = path.hasPrefix("http") ? path : "https://\(host)/\(path)"
-                    if let url = TextUtil.url(raw) {
-                        items.append(MediaItem(url: url, kind: .image))
-                    }
+                    gallery.append(path.hasPrefix("http") ? path : "https://\(host)/\(path)")
                 }
             }
-        }
-
-        if items.isEmpty {
-            var gallery = Extract.imageURLs(in: text, hosts: ["yximgs", "kwimgs", "kwaicdn"])
-            for raw in images where !gallery.contains(raw) { gallery.append(raw) }
-            for raw in gallery.prefix(30) {
-                if let url = TextUtil.url(raw) {
-                    if items.contains(where: { $0.url == url }) { continue }
-                    items.append(MediaItem(url: url, kind: .image))
-                }
+            let scattered = Extract.imageURLs(in: text, hosts: ["yximgs", "kwimgs", "kwaicdn"])
+            gallery.append(contentsOf: images)
+            for raw in Extract.uniqueImages(gallery + scattered) {
+                guard let url = TextUtil.url(raw) else { continue }
+                if items.contains(where: { $0.url == url }) { continue }
+                items.append(MediaItem(url: url, kind: .image))
             }
         }
 
@@ -181,107 +188,6 @@ final class Parser {
         return work
     }
 
-    // MARK: - 小红书
-
-    private func xhs(_ url: URL) async throws -> Work {
-        var final = url
-        if let (data, resolved) = try? await HTTP.get(url, ua: UA.iphone) {
-            final = resolved
-            let html = String(decoding: data, as: UTF8.self)
-            if let note = noteJSON(from: html), let work = buildXHS(text: note, meta: metaTags(in: html)),
-               !work.items.isEmpty {
-                return work
-            }
-        }
-
-        if let noteID = XHSWeb.noteID(from: final) ?? XHSWeb.noteID(from: url),
-           let note = await XHSWeb.fetch(noteID: noteID, token: XHSWeb.token(from: final) ?? XHSWeb.token(from: url)) {
-            var work = Work(platform: .xhs)
-            work.title = note.title
-            work.author = note.author
-            if let video = note.video, let videoURL = TextUtil.url(video) {
-                work.items.append(MediaItem(url: videoURL, kind: .video))
-            }
-            for raw in note.images {
-                if let imageURL = TextUtil.url(raw), !work.items.contains(where: { $0.url == imageURL }) {
-                    work.items.append(MediaItem(url: imageURL, kind: .image))
-                }
-            }
-            work.cover = work.items.first?.url
-            if note.liked > 0 { work.stats.append(("点赞", Parser.format(note.liked))) }
-            if note.collected > 0 { work.stats.append(("收藏", Parser.format(note.collected))) }
-            if note.comment > 0 { work.stats.append(("评论", Parser.format(note.comment))) }
-            if !work.items.isEmpty { return work }
-        }
-
-        if let harvested = await Harvester.shared.harvest(url: final, platform: .xhs),
-           let work = buildXHS(text: harvested.allText, meta: harvested.meta,
-                               videoSrc: harvested.videoSrc, extra: harvested.images),
-           !work.items.isEmpty {
-            return work
-        }
-        throw ParseError.failed("小红书没有拿到内容。先在「在应用内登录小红书」登录一次，再解析分享链接（分享链接里要带 xsec_token）。")
-    }
-
-    private func noteJSON(from html: String) -> String? {
-        guard let json = HTML.extractJSON(after: "window.__INITIAL_STATE__", in: html),
-              let map = JSONPath.find("noteDetailMap", in: json) as? [String: Any],
-              let entry = map.values.first as? [String: Any],
-              let note = entry["note"] as? [String: Any],
-              let data = try? JSONSerialization.data(withJSONObject: note, options: []) else { return nil }
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    private func buildXHS(text: String, meta: [String: String], videoSrc: String? = nil, extra: [String] = []) -> Work? {
-        guard !text.isEmpty || videoSrc != nil || !extra.isEmpty else { return nil }
-        var work = Work(platform: .xhs)
-        work.title = Extract.jsonString("title", in: text)
-            ?? Extract.jsonString("desc", in: text)
-            ?? meta["og:title"] ?? ""
-        work.author = Extract.jsonString("nickname", in: text) ?? ""
-
-        var items: [MediaItem] = []
-        if let master = Extract.jsonString("masterUrl", in: text) ?? Extract.jsonString("master_url", in: text),
-           let url = TextUtil.url(master) {
-            items.append(MediaItem(url: url, kind: .video))
-        } else if let first = Extract.mediaURLs(in: text).first, let url = TextUtil.url(first) {
-            items.append(MediaItem(url: url, kind: .video))
-        } else if let videoSrc, let url = TextUtil.url(videoSrc) {
-            items.append(MediaItem(url: url, kind: .video))
-        }
-
-        if items.isEmpty {
-            var gallery: [String] = []
-            for key in ["urlDefault", "url_default", "urlPre", "url"] {
-                guard let regex = try? NSRegularExpression(pattern: "\"\\(key)\"\\s*:\\s*\"(https[^\"]+)\"") else { continue }
-                let ns = text as NSString
-                for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                    let raw = Extract.unescape(ns.substring(with: match.range(at: 1)))
-                    if (raw.contains("xhscdn") || raw.contains("sns-webpic")), !gallery.contains(raw) {
-                        gallery.append(raw)
-                    }
-                }
-            }
-            for raw in extra where raw.contains("xhscdn") && !gallery.contains(raw) {
-                gallery.append(raw)
-            }
-            let filtered = gallery.filter {
-                $0.contains(".jpg") || $0.contains(".webp") || $0.contains(".png") || $0.contains("sns-webpic")
-            }
-            for raw in filtered.prefix(40) {
-                if let url = TextUtil.url(raw) {
-                    items.append(MediaItem(url: url, kind: .image))
-                }
-            }
-        }
-
-        work.items = items
-        work.cover = meta["og:image"].flatMap(TextUtil.url) ?? items.first?.url
-        work.stats = stats(in: text, keys: [("点赞", "likedCount"), ("收藏", "collectedCount"),
-                                            ("评论", "commentCount")])
-        return work
-    }
-
     // MARK: - 通用
 
     private func metaTags(in html: String) -> [String: String] {
@@ -290,9 +196,7 @@ final class Parser {
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return meta }
         let ns = html as NSString
         for match in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
-            let key = ns.substring(with: match.range(at: 1))
-            let value = ns.substring(with: match.range(at: 2))
-            meta[key] = value
+            meta[ns.substring(with: match.range(at: 1))] = ns.substring(with: match.range(at: 2))
         }
         return meta
     }
@@ -301,18 +205,14 @@ final class Parser {
         var result: [(String, String)] = []
         for (label, key) in keys {
             guard let value = Extract.jsonInt(key, in: text), value > 0 else { continue }
-            result.append((label, Self.format(value)))
+            result.append((label, Parser.format(value)))
         }
         return result
     }
 
     static func format(_ value: Int) -> String {
-        if value >= 100_000_000 {
-            return String(format: "%.1f亿", Double(value) / 100_000_000)
-        }
-        if value >= 10_000 {
-            return String(format: "%.1f万", Double(value) / 10_000)
-        }
+        if value >= 100_000_000 { return String(format: "%.1f亿", Double(value) / 100_000_000) }
+        if value >= 10_000 { return String(format: "%.1f万", Double(value) / 10_000) }
         return "\(value)"
     }
 

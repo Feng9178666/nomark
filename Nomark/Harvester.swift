@@ -161,8 +161,6 @@ final class Harvester: NSObject {
             return list
         case .kuaishou:
             return [(url, UA.iphone)]
-        case .xhs:
-            return [(url, UA.iphone), (url, UA.web)]
         }
     }
 
@@ -224,10 +222,6 @@ final class Harvester: NSObject {
         case .kuaishou:
             if !harvested.mediaURLs(platform: .kuaishou).isEmpty { return true }
             return !Extract.imageURLs(in: harvested.allText, hosts: ["yximgs", "kwimgs", "kwaicdn"]).isEmpty
-        case .xhs:
-            if !Extract.mediaURLs(in: harvested.allText).isEmpty { return true }
-            if !Extract.imageURLs(in: harvested.allText, hosts: ["xhscdn"]).isEmpty { return true }
-            return !(harvested.videoSrc ?? "").isEmpty
         }
     }
 

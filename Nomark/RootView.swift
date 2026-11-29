@@ -19,7 +19,7 @@ struct RootView: View {
                 Section {
                     ZStack(alignment: .topLeading) {
                         if input.isEmpty {
-                            Text("粘贴抖音、快手、小红书的分享链接")
+                            Text("粘贴抖音、快手的分享链接")
                                 .foregroundStyle(.tertiary)
                                 .padding(.top, 8)
                                 .padding(.leading, 5)
@@ -245,6 +245,22 @@ private struct ImagePicker: View {
                     if isOn { selected.remove(item.id) } else { selected.insert(item.id) }
                 } label: {
                     ZStack(alignment: .bottomTrailing) {
+                        if item.pairedVideo != nil {
+                            VStack {
+                                HStack {
+                                    Text("实况")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(.black.opacity(0.45), in: Capsule())
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                }
+                                Spacer()
+                            }
+                            .padding(5)
+                            .zIndex(2)
+                        }
                         AsyncImage(url: item.url) { phase in
                             if let image = phase.image {
                                 image.resizable().aspectRatio(contentMode: .fill)
