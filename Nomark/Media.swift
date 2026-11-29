@@ -65,7 +65,6 @@ struct Work {
         if !stats.isEmpty {
             lines.append(stats.map { "\($0.label) \($0.value)" }.joined(separator: " · "))
         }
-        lines.append(items.map { $0.url.absoluteString }.joined(separator: "\n"))
         return lines.joined(separator: "\n")
     }
 }

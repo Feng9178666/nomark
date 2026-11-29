@@ -83,10 +83,12 @@ final class Parser {
             items.append(MediaItem(url: url, kind: .video))
         }
 
-        let images = Extract.imageURLs(in: text, hosts: ["douyinpic", "byteimg", "pstatp", "zhoujun"])
-        for raw in images.prefix(20) {
-            if let url = TextUtil.url(raw) {
-                items.append(MediaItem(url: url, kind: .image))
+        if items.isEmpty {
+            let images = Extract.imageURLs(in: text, hosts: ["douyinpic", "byteimg", "pstatp"])
+            for raw in images.prefix(30) {
+                if let url = TextUtil.url(raw) {
+                    items.append(MediaItem(url: url, kind: .image))
+                }
             }
         }
 
