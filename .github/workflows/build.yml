@@ -1,0 +1,89 @@
+name: build-ios
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Environment
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: |
+          set -e
+          if command -v xcodegen >/dev/null 2>&1; then
+            echo "XCODEGEN=xcodegen" >> "$GITHUB_ENV"; xcodegen --version; exit 0
+          fi
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen >/dev/null 2>&1 || true
+          if command -v xcodegen >/dev/null 2>&1; then
+            echo "XCODEGEN=xcodegen" >> "$GITHUB_ENV"; xcodegen --version; exit 0
+          fi
+          for V in 2.44.1 2.43.0 2.42.0; do
+            URL="https://github.com/yonaskolb/XcodeGen/releases/download/${V}/xcodegen.zip"
+            if curl -fsSL -o /tmp/xcodegen.zip "$URL"; then
+              rm -rf /tmp/xg && unzip -q -o /tmp/xcodegen.zip -d /tmp/xg
+              BIN=$(find /tmp/xg -type f -name xcodegen | head -1)
+              chmod +x "$BIN"
+              echo "XCODEGEN=$BIN" >> "$GITHUB_ENV"
+              "$BIN" --version
+              exit 0
+            fi
+          done
+          echo "xcodegen unavailable"; exit 1
+
+      - name: Generate app icon
+        run: node tools/mkicon.mjs Nomark/Assets.xcassets/AppIcon.appiconset/icon1024.png
+
+      - name: Generate Xcode project
+        run: $XCODEGEN generate --spec project.yml
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project Nomark.xcodeproj \
+            -scheme Nomark \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Package unsigned IPA
+        if: success()
+        run: |
+          set -e
+          cd build/Build/Products/Release-iphoneos
+          rm -rf "$GITHUB_WORKSPACE/Payload"
+          mkdir -p "$GITHUB_WORKSPACE/Payload"
+          cp -R Nomark.app "$GITHUB_WORKSPACE/Payload/"
+          cd "$GITHUB_WORKSPACE"
+          rm -f Nomark-unsigned.ipa
+          zip -qry Nomark-unsigned.ipa Payload
+          ls -lh Nomark-unsigned.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" Payload/Nomark.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Payload/Nomark.app/Info.plist
+
+      - name: Publish release
+        if: always()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: build ${{ github.run_number }}
+          fail_on_unmatched_files: false
+          files: |
+            Nomark-unsigned.ipa
+            build.log
