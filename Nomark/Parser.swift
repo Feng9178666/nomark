@@ -4,7 +4,7 @@ struct Parser {
     static let shared = Parser()
 
     func parse(_ text: String) async throws -> ParseResult {
-        guard let url = Text.firstURL(in: text) else { throw ParseError.invalidLink }
+        guard let url = TextUtil.firstURL(in: text) else { throw ParseError.invalidLink }
         let host = (url.host ?? "").lowercased()
         if host.contains("douyin") {
             return try await parseDouyin(url)
@@ -34,8 +34,8 @@ struct Parser {
         if awemeID == nil {
             if let (data, _) = try? await HTTP.get(final, ua: UA.iphone, referer: Platform.douyin.referer) {
                 let html = String(decoding: data, as: UTF8.self)
-                awemeID = Text.firstGroup("\"aweme_id\"\\s*:\\s*\"(\\d{15,25})\"", in: html)
-                    ?? Text.firstGroup("/video/(\\d{15,25})", in: html)
+                awemeID = TextUtil.firstGroup("\"aweme_id\"\\s*:\\s*\"(\\d{15,25})\"", in: html)
+                    ?? TextUtil.firstGroup("/video/(\\d{15,25})", in: html)
             }
         }
 
@@ -60,7 +60,7 @@ struct Parser {
             "aweme_id=(\\d{15,25})"
         ]
         for pattern in patterns {
-            if let hit = Text.firstGroup(pattern, in: text) { return hit }
+            if let hit = TextUtil.firstGroup(pattern, in: text) { return hit }
         }
         return nil
     }
@@ -104,13 +104,13 @@ struct Parser {
         if let coverDict = JSONPath.find("cover", in: json) as? [String: Any],
            let list = coverDict["url_list"] as? [String],
            let first = list.first {
-            cover = Text.url(first)
+            cover = TextUtil.url(first)
         }
 
         if let images = JSONPath.find("images", in: json) as? [[String: Any]] {
             for image in images {
                 guard let list = image["url_list"] as? [String], let raw = list.last else { continue }
-                if let url = Text.url(raw) {
+                if let url = TextUtil.url(raw) {
                     assets.append(MediaAsset(url: url, isVideo: false))
                     if cover == nil { cover = url }
                 }
@@ -131,14 +131,14 @@ struct Parser {
                 .replacingOccurrences(of: "playwm", with: "play")
                 .replacingOccurrences(of: "&watermark=1", with: "&watermark=0")
                 .replacingOccurrences(of: "watermark=1", with: "watermark=0")
-            if let url = Text.url(fixed) {
+            if let url = TextUtil.url(fixed) {
                 primary = url
                 break
             }
         }
 
         if let uri, !uri.isEmpty,
-           let url = Text.url("https://aweme.snssdk.com/aweme/v1/play/?video_id=\(uri)&ratio=1080p&line=0") {
+           let url = TextUtil.url("https://aweme.snssdk.com/aweme/v1/play/?video_id=\(uri)&ratio=1080p&line=0") {
             if primary == nil { primary = url } else { alternates.append(url) }
         }
 
@@ -163,11 +163,11 @@ struct Parser {
             let fixed = raw
                 .replacingOccurrences(of: "playwm", with: "play")
                 .replacingOccurrences(of: "&watermark=1", with: "&watermark=0")
-            if let url = Text.url(fixed), !urls.contains(url) { urls.append(url) }
+            if let url = TextUtil.url(fixed), !urls.contains(url) { urls.append(url) }
         }
         guard let first = urls.first else { return nil }
         return ParseResult(platform: .douyin, title: harvest.title, author: "",
-                           cover: Text.url(harvest.meta["og:image"]),
+                           cover: TextUtil.url(harvest.meta["og:image"]),
                            assets: [MediaAsset(url: first, isVideo: true, alternates: Array(urls.dropFirst()))])
     }
 
@@ -196,26 +196,26 @@ struct Parser {
 
         if let list = JSONPath.find("mainMvUrls", in: state) as? [[String: Any]] {
             for item in list {
-                if let raw = item["url"] as? String, let url = Text.url(raw) {
+                if let raw = item["url"] as? String, let url = TextUtil.url(raw) {
                     assets.append(MediaAsset(url: url, isVideo: true))
                     break
                 }
             }
         }
-        if assets.isEmpty, let raw = JSONPath.find("srcNoMark", in: state) as? String, let url = Text.url(raw) {
+        if assets.isEmpty, let raw = JSONPath.find("srcNoMark", in: state) as? String, let url = TextUtil.url(raw) {
             assets.append(MediaAsset(url: url, isVideo: true))
         }
-        if assets.isEmpty, let raw = JSONPath.find("photoUrl", in: state) as? String, let url = Text.url(raw) {
+        if assets.isEmpty, let raw = JSONPath.find("photoUrl", in: state) as? String, let url = TextUtil.url(raw) {
             assets.append(MediaAsset(url: url, isVideo: true))
         }
 
         var cover: URL?
         if let covers = JSONPath.find("coverUrls", in: state) as? [[String: Any]],
            let raw = covers.first?["url"] as? String {
-            cover = Text.url(raw)
+            cover = TextUtil.url(raw)
         }
         if cover == nil, let raw = JSONPath.find("coverUrl", in: state) as? String {
-            cover = Text.url(raw)
+            cover = TextUtil.url(raw)
         }
 
         guard !assets.isEmpty else { throw ParseError.notFound("快手图集或视频地址为空") }
@@ -230,25 +230,25 @@ struct Parser {
     }
 
     static func kuaishou(html: String) throws -> ParseResult {
-        let candidates = Text.allMatches("https://[A-Za-z0-9\\-._~/]+(?:\\.mp4)[^\"\\\\\\s<>]*", in: html)
+        let candidates = TextUtil.allMatches("https://[A-Za-z0-9\\-._~/]+(?:\\.mp4)[^\"\\\\\\s<>]*", in: html)
             .filter { $0.contains("kwimgs") || $0.contains("kwaicdn") || $0.contains("gifshow") }
-        guard let raw = candidates.first, let url = Text.url(raw) else {
+        guard let raw = candidates.first, let url = TextUtil.url(raw) else {
             throw ParseError.notFound("快手页面里没有直链")
         }
-        let title = Text.firstGroup("\"caption\"\\s*:\\s*\"([^\"]{0,160})\"", in: html) ?? ""
-        let author = Text.firstGroup("\"userName\"\\s*:\\s*\"([^\"]{0,40})\"", in: html) ?? ""
+        let title = TextUtil.firstGroup("\"caption\"\\s*:\\s*\"([^\"]{0,160})\"", in: html) ?? ""
+        let author = TextUtil.firstGroup("\"userName\"\\s*:\\s*\"([^\"]{0,40})\"", in: html) ?? ""
         return ParseResult(platform: .kuaishou, title: title, author: author, cover: nil,
                            assets: [MediaAsset(url: url, isVideo: true)])
     }
 
     static func kuaishou(harvest: Harvested) -> ParseResult? {
-        let candidates = harvest.mediaURLs(platform: .kuaishou).compactMap { Text.url($0) }
+        let candidates = harvest.mediaURLs(platform: .kuaishou).compactMap { TextUtil.url($0) }
         if let first = candidates.first {
             return ParseResult(platform: .kuaishou, title: harvest.title, author: "",
-                               cover: Text.url(harvest.meta["og:image"]),
+                               cover: TextUtil.url(harvest.meta["og:image"]),
                                assets: [MediaAsset(url: first, isVideo: true, alternates: Array(candidates.dropFirst()))])
         }
-        let images = harvest.images.compactMap { Text.url($0) }
+        let images = harvest.images.compactMap { TextUtil.url($0) }
         guard !images.isEmpty else { return nil }
         return ParseResult(platform: .kuaishou, title: harvest.title, author: "",
                            cover: images.first,
@@ -298,7 +298,7 @@ struct Parser {
                 if raw == nil, let info = image["infoList"] as? [[String: Any]] {
                     raw = info.last?["url"] as? String
                 }
-                guard let raw, let url = Text.url(raw) else { continue }
+                guard let raw, let url = TextUtil.url(raw) else { continue }
                 images.append(MediaAsset(url: url, isVideo: false))
             }
         }
@@ -306,15 +306,15 @@ struct Parser {
         var cover = images.first?.url
         if let video = note["video"] as? [String: Any] {
             if cover == nil, let raw = video["image"] as? String {
-                cover = Text.url(raw)
+                cover = TextUtil.url(raw)
             }
             if let media = video["media"] as? [String: Any],
                let stream = media["stream"] as? [String: Any] {
                 for key in ["h264", "h265", "av1"] {
                     guard let list = stream[key] as? [[String: Any]] else { continue }
                     for item in list {
-                        guard let raw = item["masterUrl"] as? String, let url = Text.url(raw) else { continue }
-                        let alternates = (item["backupUrls"] as? [String] ?? []).compactMap { Text.url($0) }
+                        guard let raw = item["masterUrl"] as? String, let url = TextUtil.url(raw) else { continue }
+                        let alternates = (item["backupUrls"] as? [String] ?? []).compactMap { TextUtil.url($0) }
                         return ParseResult(platform: .xhs, title: title, author: author, cover: cover,
                                            assets: [MediaAsset(url: url, isVideo: true, alternates: alternates)])
                     }
@@ -332,13 +332,13 @@ struct Parser {
            let result = try? xhs(state: json) {
             return result
         }
-        let videos = harvest.mediaURLs(platform: .xhs).compactMap { Text.url($0) }
+        let videos = harvest.mediaURLs(platform: .xhs).compactMap { TextUtil.url($0) }
         if let first = videos.first {
             return ParseResult(platform: .xhs, title: harvest.title, author: "",
-                               cover: Text.url(harvest.meta["og:image"]),
+                               cover: TextUtil.url(harvest.meta["og:image"]),
                                assets: [MediaAsset(url: first, isVideo: true, alternates: Array(videos.dropFirst()))])
         }
-        let images = harvest.images.filter { $0.contains("xhscdn") }.compactMap { Text.url($0) }
+        let images = harvest.images.filter { $0.contains("xhscdn") }.compactMap { TextUtil.url($0) }
         guard !images.isEmpty else { return nil }
         return ParseResult(platform: .xhs, title: harvest.title, author: "",
                            cover: images.first,

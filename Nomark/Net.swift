@@ -114,7 +114,7 @@ enum JSONPath {
     }
 }
 
-enum Text {
+enum TextUtil {
     static func normalize(_ raw: String) -> String {
         var text = raw
         text = text.replacingOccurrences(of: "\\u0026", with: "&")
