@@ -184,27 +184,43 @@ final class Parser {
     // MARK: - 小红书
 
     private func xhs(_ url: URL) async throws -> Work {
-        var html = ""
         var final = url
         if let (data, resolved) = try? await HTTP.get(url, ua: UA.iphone) {
-            html = String(decoding: data, as: UTF8.self)
             final = resolved
+            let html = String(decoding: data, as: UTF8.self)
+            if let note = noteJSON(from: html), let work = buildXHS(text: note, meta: metaTags(in: html)),
+               !work.items.isEmpty {
+                return work
+            }
         }
 
-        if let note = noteJSON(from: html), let work = buildXHS(text: note, meta: metaTags(in: html)),
-           !work.items.isEmpty {
-            return work
+        if let noteID = XHSWeb.noteID(from: final) ?? XHSWeb.noteID(from: url),
+           let note = await XHSWeb.fetch(noteID: noteID, token: XHSWeb.token(from: final) ?? XHSWeb.token(from: url)) {
+            var work = Work(platform: .xhs)
+            work.title = note.title
+            work.author = note.author
+            if let video = note.video, let videoURL = TextUtil.url(video) {
+                work.items.append(MediaItem(url: videoURL, kind: .video))
+            }
+            for raw in note.images {
+                if let imageURL = TextUtil.url(raw), !work.items.contains(where: { $0.url == imageURL }) {
+                    work.items.append(MediaItem(url: imageURL, kind: .image))
+                }
+            }
+            work.cover = work.items.first?.url
+            if note.liked > 0 { work.stats.append(("点赞", Parser.format(note.liked))) }
+            if note.collected > 0 { work.stats.append(("收藏", Parser.format(note.collected))) }
+            if note.comment > 0 { work.stats.append(("评论", Parser.format(note.comment))) }
+            if !work.items.isEmpty { return work }
         }
-        if let work = buildXHS(text: html, meta: metaTags(in: html)), !work.items.isEmpty {
-            return work
-        }
+
         if let harvested = await Harvester.shared.harvest(url: final, platform: .xhs),
            let work = buildXHS(text: harvested.allText, meta: harvested.meta,
                                videoSrc: harvested.videoSrc, extra: harvested.images),
            !work.items.isEmpty {
             return work
         }
-        throw ParseError.failed("小红书没有拿到内容，笔记可能需要先在应用里登录小红书")
+        throw ParseError.failed("小红书没有拿到内容。先在「在应用内登录小红书」登录一次，再解析分享链接（分享链接里要带 xsec_token）。")
     }
 
     private func noteJSON(from html: String) -> String? {
@@ -225,9 +241,10 @@ final class Parser {
         work.author = Extract.jsonString("nickname", in: text) ?? ""
 
         var items: [MediaItem] = []
-        if let master = Extract.jsonString("masterUrl", in: text), let url = TextUtil.url(master) {
+        if let master = Extract.jsonString("masterUrl", in: text) ?? Extract.jsonString("master_url", in: text),
+           let url = TextUtil.url(master) {
             items.append(MediaItem(url: url, kind: .video))
-        } else if let url = Extract.mediaURLs(in: text).first.flatMap(TextUtil.url) {
+        } else if let first = Extract.mediaURLs(in: text).first, let url = TextUtil.url(first) {
             items.append(MediaItem(url: url, kind: .video))
         } else if let videoSrc, let url = TextUtil.url(videoSrc) {
             items.append(MediaItem(url: url, kind: .video))
@@ -235,21 +252,22 @@ final class Parser {
 
         if items.isEmpty {
             var gallery: [String] = []
-            for key in ["urlDefault", "urlPre", "url"] {
-                guard let regex = try? NSRegularExpression(
-                    pattern: "\"\(key)\"\\s*:\\s*\"(https[^\"]+)\"") else { continue }
+            for key in ["urlDefault", "url_default", "urlPre", "url"] {
+                guard let regex = try? NSRegularExpression(pattern: "\"\\(key)\"\\s*:\\s*\"(https[^\"]+)\"") else { continue }
                 let ns = text as NSString
                 for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
                     let raw = Extract.unescape(ns.substring(with: match.range(at: 1)))
-                    if raw.contains("xhscdn") || raw.contains("sns-webpic") {
-                        if !gallery.contains(raw) { gallery.append(raw) }
+                    if (raw.contains("xhscdn") || raw.contains("sns-webpic")), !gallery.contains(raw) {
+                        gallery.append(raw)
                     }
                 }
             }
             for raw in extra where raw.contains("xhscdn") && !gallery.contains(raw) {
                 gallery.append(raw)
             }
-            let filtered = gallery.filter { $0.contains(".jpg") || $0.contains(".webp") || $0.contains(".png") || $0.contains("sns-webpic") }
+            let filtered = gallery.filter {
+                $0.contains(".jpg") || $0.contains(".webp") || $0.contains(".png") || $0.contains("sns-webpic")
+            }
             for raw in filtered.prefix(40) {
                 if let url = TextUtil.url(raw) {
                     items.append(MediaItem(url: url, kind: .image))

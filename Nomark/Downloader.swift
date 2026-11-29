@@ -6,12 +6,12 @@ final class Downloader {
 
     private var photoAuthorized = false
 
-    func save(_ work: Work, progress: @escaping (Int, Int) -> Void) async throws -> Int {
+    func save(_ items: [MediaItem], progress: @escaping (Int, Int) -> Void) async throws -> Int {
         try await authorize()
 
         var saved = 0
-        let total = work.items.count
-        for (offset, item) in work.items.enumerated() {
+        let total = items.count
+        for (offset, item) in items.enumerated() {
             let file = try await download(item)
             defer { try? FileManager.default.removeItem(at: file) }
             try await write(file, kind: item.kind)
